@@ -2,12 +2,17 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from src.utils.inference_profiler import InferenceProfiler
-# from src.specbench.answer import GenerationMetrics
+from src.specbench.answer import GenerationMetrics
 from transformers.cache_utils import DynamicCache
 
 class DummyDraftModel:
     def __init__(self, model_name: str, tokenizer: AutoTokenizer, temperature: float, top_p: float, device: str):
-        self.model = AutoModelForCausalLM.from_pretrained(model_name, device_map="auto")
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            device_map="auto",
+            torch_dtype=torch.float16,
+            
+        )
         self.model.eval()
         
         print("\n--- Проверка квантования Драфт-модели ---")
@@ -47,19 +52,19 @@ class DummyDraftModel:
         tokens_out = torch.empty((bsz, num_tokens), device=device, dtype=input_ids.dtype)
         logits_out = torch.empty((bsz, num_tokens, vocab), device=device, dtype=torch.float16)
 
-        # 1. Определяем, что нужно докормить драфт-модели
         cache_len = past_key_values.get_seq_length()
+            
         curr_input = input_ids[:, cache_len:]
-        curr_attn_mask = attention_mask
-        
-        # 2. ЕДИНЫЙ ЦИКЛ ГЕНЕРАЦИИ
+        curr_pos_ids = torch.arange(cache_len, cache_len + curr_input.shape[1], device=device).unsqueeze(0)
+        full_attn_mask = torch.cat([
+            attention_mask,
+            torch.ones((bsz, num_tokens), device=device, dtype=attention_mask.dtype)
+        ], dim=-1)
         
         for i in range(num_tokens):
-            # Задаем позиционные ID только для того, что подаем сейчас
-            curr_pos_ids = torch.arange(cache_len, cache_len + curr_input.shape[1], device=device).unsqueeze(0)
-
-            # Делаем forward pass
-            # with prof.measure('draft_forward_time'):
+            curr_attn_mask = full_attn_mask[:, :cache_len + curr_input.shape[1]]
+            # curr_pos_ids = torch.tensor([[cache_len]], device=device)
+            
             outputs = self.model(
                 input_ids=curr_input,
                 attention_mask=curr_attn_mask,
@@ -68,10 +73,8 @@ class DummyDraftModel:
                 use_cache=True
             )
 
-            # Берем логиты последнего токена
             logits = outputs.logits[:, -1]
 
-            # Сэмплируем следующий токен
             if self.temperature > 0:
                 probs = torch.softmax(logits / self.temperature, dim=-1)
                 next_token = torch.multinomial(probs, 1)
@@ -81,12 +84,10 @@ class DummyDraftModel:
             tokens_out[:, i] = next_token.squeeze(1)
             logits_out[:, i] = logits
 
-            # Подготавливаем входы для следующей итерации
+            cache_len += curr_input.shape[1]
             curr_input = next_token
-            # Обновляем длину кэша
-            cache_len = past_key_values.get_seq_length()
-            # Расширяем маску внимания на 1 токен
-            curr_attn_mask = torch.cat([curr_attn_mask, torch.ones((bsz, 1), device=device, dtype=curr_attn_mask.dtype)], dim=-1)
+            curr_pos_ids = torch.tensor([[cache_len]], device=device)
+            # curr_attn_mask = torch.cat([curr_attn_mask, torch.ones((bsz, 1), device=device, dtype=curr_attn_mask.dtype)], dim=-1)
 
         return tokens_out, logits_out
 
@@ -103,7 +104,7 @@ class SpeculativeBaseline:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.temperature = temperature
         self.tokenizer = AutoTokenizer.from_pretrained(target_model_name)
-        self.target_model = AutoModelForCausalLM.from_pretrained(target_model_name, device_map="auto")
+        self.target_model = AutoModelForCausalLM.from_pretrained(target_model_name, device_map="auto", torch_dtype="auto")
         self.target_model.eval()
         self.draft_model = DummyDraftModel(draft_model_name, self.tokenizer, temperature=temperature, top_p=top_p, device=self.device)
         self.top_p = top_p
